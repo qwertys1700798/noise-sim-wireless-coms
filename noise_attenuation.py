@@ -2,6 +2,8 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
+import schemdraw
+import schemdraw.elements as elm
 
 os.makedirs("figures", exist_ok=True)
 rng = np.random.default_rng(42) # fixed seed for repeatable results
@@ -75,7 +77,7 @@ def task_noise():
         ax.plot(t * 1e3, rx, lw=1, label="Output")
         ax.set_ylabel("V"); ax.set_title(f"Noise RMS = {n} V"); ax.grid(alpha=.3)
     axes[0].legend(loc="upper right"); axes[-1].set_xlabel("Time (ms)")
-    fig.suptitle("Tasks 1–2: Effect of increasing noise (no attenuation)")
+    fig.suptitle("Tasks 1-2: Effect of increasing noise (no attenuation)")
     fig.tight_layout(); fig.savefig("figures/1_noise_effect.png", dpi=150); plt.close(fig)
  
  
@@ -115,7 +117,7 @@ def task_combinations():
             ax.grid(alpha=.3)
     for ax in axes[-1]: ax.set_xlabel("Time (ms)")
     for ax in axes[:, 0]: ax.set_ylabel("V")
-    fig.suptitle("Tasks 4–5: Input (dashed) vs output under all conditions")
+    fig.suptitle("Tasks 4-5: Input (dashed) vs output under all conditions")
     fig.tight_layout(); fig.savefig("figures/3_all_conditions.png", dpi=150); plt.close(fig)
     return rows
  
@@ -152,6 +154,56 @@ def task_evaluation(rows):
     for ax in (ax1, ax2): ax.grid(alpha=.3); ax.legend()
     fig.suptitle("Task 6: Performance evaluation")
     fig.tight_layout(); fig.savefig("figures/4_performance.png", dpi=150); plt.close(fig)
+
+def circuit_diagram():
+    with schemdraw.Drawing(show=False) as d:
+        d.config(fontsize=12)
+        NODE_X, SIG_Y, NOISE_Y = 8, 3, -0.8
+    
+        # --- Transmitter: Vs ---------------------------------------------------
+        d += elm.Ground().at((0, 0.6))
+        d += elm.SourceSin().up().at((0, 0.6)).to((0, SIG_Y)).label("Vs\n2 V pk\n1 kHz", loc="top", ofst=0.3)
+        d += elm.Line().right(1.2)
+        d += elm.Dot(open=True).label("Vin", loc="top")
+        # --- Channel attenuation: R1 -------------------------------------------
+        d += elm.ResistorVar().right(3.5).label("R1 = 10k / 20k / 100k", loc="top") \
+            .label("channel loss: G = Rf/R1", loc="bottom", fontsize=10)
+        d += elm.Line().right().tox(NODE_X)
+        node = d.add(elm.Dot())
+    
+        # --- Noise source: Vn -> R2 ---------------------------------------------
+        d += elm.Ground().at((0, -3.2))
+        d += elm.Source().up().at((0, -3.2)).to((0, NOISE_Y)).label("Vn\nnoise\n0–1 V RMS", loc="top", ofst=0.3)
+        d += elm.Line().right(1.2)
+        d += elm.Resistor().right(3.5).label("R2 = 10 kΩ", loc="bottom")
+        d += elm.Line().right().tox(NODE_X)
+        d += elm.Line().up().toy(SIG_Y)
+    
+        # --- Summing op-amp -----------------------------------------------------
+        op = elm.Opamp(leads=True).right().anchor("in1").at((NODE_X + 1.2, SIG_Y)) \
+            .label("U1  741", loc="center", fontsize=9)
+        d += op
+        d += elm.Line().at(node.center).to(op.in1)
+        d += elm.Line().left(0.6).at(op.in2)
+        d += elm.Ground()
+    
+        # --- Feedback resistor Rf -----------------------------------------------
+        d += elm.Line().up(2).at(node.center)
+        d += elm.Resistor().right().tox(op.out[0] + 0.8).label("Rf = 10 kΩ  (summing)", loc="top")
+        d += elm.Line().down().toy(op.out)
+        out = d.add(elm.Dot())
+        d += elm.Line().at(op.out).to(out.center)
+    
+        # --- Receiver: load + probe ---------------------------------------------
+        d += elm.Line().right(1.6).at(out.center)
+        rl_top = d.add(elm.Dot())
+        d += elm.Resistor().down(2.5).label("RL\n10 kΩ", loc="bottom")
+        d += elm.Ground()
+        d += elm.Line().right(1.2).at(rl_top.center)
+        d += elm.Dot(open=True).label("Vout\n(receiver /\noscilloscope)", loc="right")
+    
+        d.save("figures/5_circuit_diagram.png", dpi=170)
+        print("saved figures/5_circuit_diagram.png")
  
  
 if __name__ == "__main__":
@@ -160,4 +212,5 @@ if __name__ == "__main__":
     task_attenuation()
     rows = task_combinations()
     task_evaluation(rows)
+    circuit_diagram()
     print("\nFigures and results_table.csv saved in ./figures")
