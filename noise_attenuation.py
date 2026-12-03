@@ -1,57 +1,104 @@
+"""
+Introduction of Noise and Attenuation and Evaluation of Communication Performance
+Python equivalent of the Proteus simulation.
+
+Circuit modelled (see figures/5_circuit_diagram.png):
+  Vs -> R1 -> [U1 summing amp, Rf] <- R2 <- Vn      (U1 output = -(G*Vs + Vn))
+  U1 -> [U2 unity-gain inverter]                     (U2 output = +(G*Vs + Vn))
+  U2 -> RL / Vout (receiver)
+with G = Rf/R1 and unity gain on the noise path (R2 = Rf), so the overall
+transfer function is exactly   Vout = G*Vs + Vn   (no net inversion).
+"""
 import os
+
 import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # works without a display
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 import schemdraw
 import schemdraw.elements as elm
 
-os.makedirs("figures", exist_ok=True)
-rng = np.random.default_rng(42) # fixed seed for repeatable results
+OUT = "figures"
+os.makedirs(OUT, exist_ok=True)
+
+# ------------------------------------------------------------------
+# Simulation parameters
+# ------------------------------------------------------------------
+fs = 100_000                    # sampling rate (Hz)
+f0 = 1_000                      # signal frequency (Hz)
+n_cycles = 5                    # whole number of cycles -> exact amplitude estimate
+N = int(fs * n_cycles / f0)     # 500 samples
+t = np.arange(N) / fs
+
+A_REF = 2.0                                  # reference transmitted amplitude (V peak)
+AMPLITUDES = [2.0, 1.0, 0.2]                 # transmitted amplitudes (V peak)
+NOISE_LEVELS = [0.0, 0.1, 0.5, 1.0]          # noise RMS voltage (V)
+GAINS = [1.0, 0.5, 0.1]                      # channel gain G = Rf/R1 (1 = no loss)
+
+# One fixed, unit-RMS noise realisation, scaled for every test. Every condition
+# therefore sees the SAME noise shape and the noise RMS is exactly as stated.
+_u = np.random.default_rng(42).standard_normal(N)
+_u -= _u.mean()
+UNIT_NOISE = _u / np.sqrt(np.mean(_u ** 2))
 
 
-# simulation prams
-fs = 100_000 # sampling rate (Hz)
-f0 = 1_000 # signal frequency (Hz)
-A_tx = 2.0 # transmitted amplitude (v)
-duration = 0.005 # 5 ms = 5 cycle
-t = np.arange(0, duration, 1 / fs)
-
-noise_levels = [0.0, 0.1, 0.5, 1.0] # noise RMS voltage (v)
-attenuations = [1.0, 0.5, 0.1] # channel gain (1 = no loss)
-
-
+# ------------------------------------------------------------------
+# Model blocks
+# ------------------------------------------------------------------
 def transmitter(amplitude):
-    """Clean sine wave carrier."""
+    """Clean sine-wave carrier."""
     return amplitude * np.sin(2 * np.pi * f0 * t)
- 
+
+
 def channel(signal, gain, noise_rms):
-    """Attenuate the signal, then add white Gaussian noise at the receiver."""
-    attenuated = gain * signal
-    noise = rng.normal(0, noise_rms, size=signal.shape) if noise_rms > 0 else np.zeros_like(signal)
-    return attenuated + noise, attenuated, noise
- 
+    """Attenuate, then add white Gaussian noise at the receiver.
+    Returns (received, attenuated_clean)."""
+    clean = gain * signal
+    return clean + noise_rms * UNIT_NOISE, clean
+
+
 def rms(x):
     return np.sqrt(np.mean(x ** 2))
- 
-def evaluate(tx, rx, attenuated):
+
+
+def fundamental_amplitude(x):
+    """Peak amplitude of the f0 component (single-bin DFT, exact for whole cycles)."""
+    return 2 / N * np.abs(np.sum(x * np.exp(-2j * np.pi * f0 * t)))
+
+
+def evaluate(tx, rx, clean):
     """Performance metrics for one test condition."""
-    noise = rx - attenuated
-    p_sig, p_noise = np.mean(attenuated ** 2), np.mean(noise ** 2)
-    snr_db = np.inf if p_noise == 0 else 10 * np.log10(p_sig / p_noise)
-    amp_loss_db = 20 * np.log10(rms(attenuated) / rms(tx))
-    # Distortion: how far the received waveform's SHAPE is from the original
-    # (correlation coefficient: 1 = identical shape, 0 = unrelated)
+    noise = rx - clean
+    snr_db = np.inf if rms(noise) == 0 else 10 * np.log10(np.mean(clean ** 2) / np.mean(noise ** 2))
+    a_tx, a_rx = fundamental_amplitude(tx), fundamental_amplitude(rx)
+    amp_red_pct = (1 - a_rx / a_tx) * 100
+    amp_red_db = 20 * np.log10(a_rx / a_tx)
     corr = np.corrcoef(tx, rx)[0, 1]
-    distortion_pct = (1 - corr) * 100
-    return snr_db, amp_loss_db, corr, distortion_pct
- 
- 
-# ---------------------------------------------------------------
-# Figure 0: system block diagram (the "circuit" for the report)
-# ---------------------------------------------------------------
+    distortion_pct = (1 - corr) * 100          # waveform-shape distortion
+    return dict(snr_dB=snr_db, rx_amp_V=a_rx, amp_reduction_pct=amp_red_pct,
+                amp_reduction_dB=amp_red_db, correlation=corr, distortion_pct=distortion_pct)
+
+
+def run_case(a_tx, gain, noise_rms):
+    tx = transmitter(a_tx)
+    rx, clean = channel(tx, gain, noise_rms)
+    row = dict(tx_amp_V=a_tx, gain=gain, noise_rms_V=noise_rms)
+    row.update(evaluate(tx, rx, clean))
+    return tx, rx, row
+
+
+def snr_label(snr):
+    return "inf" if np.isinf(snr) else f"{snr:.1f}"
+
+
+# ------------------------------------------------------------------
+# Figure 0: system block diagram
+# ------------------------------------------------------------------
 def block_diagram():
     fig, ax = plt.subplots(figsize=(10, 2.6))
-    blocks = [("Transmitter\n(sine, 1 kHz, 2 V)", 0.5), ("Channel\nattenuation ×G", 3.0),
+    blocks = [("Transmitter\n(sine, 1 kHz)", 0.5), ("Channel\nattenuation G", 3.0),
               ("Σ\nadd noise", 5.5), ("Receiver\n(measure, compare)", 8.0)]
     for label, x in blocks:
         ax.add_patch(FancyBboxPatch((x, 0.8), 1.8, 1.0, boxstyle="round,pad=0.05",
@@ -61,151 +108,204 @@ def block_diagram():
         ax.annotate("", xy=(x1, 1.3), xytext=(x0, 1.3), arrowprops=dict(arrowstyle="->", lw=1.5))
     ax.text(6.4, 0.05, "AWGN noise source", ha="center", fontsize=9)
     ax.annotate("", xy=(6.4, 0.75), xytext=(6.4, 0.3), arrowprops=dict(arrowstyle="->", lw=1.5))
-    ax.set_xlim(0, 10.3); ax.set_ylim(-0.1, 2.2); ax.axis("off")
-    ax.set_title("Communication system model")
-    fig.tight_layout(); fig.savefig("figures/0_block_diagram.png", dpi=150); plt.close(fig)
+    ax.set_xlim(0, 10.3)
+    ax.set_ylim(-0.1, 2.2)
+    ax.axis("off")
+    ax.set_title("Communication system model:  Vout = G·Vs + Vn")
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/0_block_diagram.png", dpi=150)
+    plt.close(fig)
 
-# ---------------------------------------------------------------
-# Tasks 1 & 2: effect of noise on the signal
-# ---------------------------------------------------------------
+
+# ------------------------------------------------------------------
+# Tasks 2: introduce noise
+# ------------------------------------------------------------------
 def task_noise():
-    tx = transmitter(A_tx)
-    fig, axes = plt.subplots(len(noise_levels), 1, figsize=(10, 9), sharex=True)
-    for ax, n in zip(axes, noise_levels):
-        rx, att, _ = channel(tx, 1.0, n)
+    fig, axes = plt.subplots(len(NOISE_LEVELS), 1, figsize=(10, 9), sharex=True, sharey=True)
+    for ax, n in zip(axes, NOISE_LEVELS):
+        tx, rx, row = run_case(A_REF, 1.0, n)
         ax.plot(t * 1e3, tx, "k--", lw=1, label="Input")
         ax.plot(t * 1e3, rx, lw=1, label="Output")
-        ax.set_ylabel("V"); ax.set_title(f"Noise RMS = {n} V"); ax.grid(alpha=.3)
-    axes[0].legend(loc="upper right"); axes[-1].set_xlabel("Time (ms)")
-    fig.suptitle("Tasks 1-2: Effect of increasing noise (no attenuation)")
-    fig.tight_layout(); fig.savefig("figures/1_noise_effect.png", dpi=150); plt.close(fig)
- 
- 
-# ---------------------------------------------------------------
+        ax.set_ylabel("V")
+        ax.set_title(f"Noise RMS = {n} V   (SNR = {snr_label(row['snr_dB'])} dB)")
+        ax.grid(alpha=.3)
+    axes[0].legend(loc="upper right")
+    axes[-1].set_xlabel("Time (ms)")
+    fig.suptitle("Task 2: Effect of increasing noise (no attenuation, 2 V input)")
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/1_noise_effect.png", dpi=150)
+    plt.close(fig)
+
+
+# ------------------------------------------------------------------
 # Task 3: attenuation
-# ---------------------------------------------------------------
+# ------------------------------------------------------------------
 def task_attenuation():
-    tx = transmitter(A_tx)
+    tx = transmitter(A_REF)
     fig, ax = plt.subplots(figsize=(10, 4))
     ax.plot(t * 1e3, tx, "k--", lw=1.2, label="Input (G = 1)")
-    for g in attenuations[1:]:
-        rx, _, _ = channel(tx, g, 0.0)
-        ax.plot(t * 1e3, rx, lw=1.2, label=f"Received, G = {g}  ({20*np.log10(g):.1f} dB)")
-    ax.set_xlabel("Time (ms)"); ax.set_ylabel("V"); ax.grid(alpha=.3); ax.legend()
-    ax.set_title("Task 3: Attenuation reduces received amplitude (no noise)")
-    fig.tight_layout(); fig.savefig("figures/2_attenuation.png", dpi=150); plt.close(fig)
- 
- 
-# ---------------------------------------------------------------
-# Tasks 4 & 5: all combinations, compared side by side
-# ---------------------------------------------------------------
-def task_combinations():
-    tx = transmitter(A_tx)
-    rows = []
-    fig, axes = plt.subplots(len(attenuations), len(noise_levels), figsize=(15, 8),
+    for g in GAINS[1:]:
+        rx, _ = channel(tx, g, 0.0)
+        ax.plot(t * 1e3, rx, lw=1.2, label=f"Received, G = {g}  ({20 * np.log10(g):.1f} dB)")
+    ax.set_xlabel("Time (ms)")
+    ax.set_ylabel("V")
+    ax.grid(alpha=.3)
+    ax.legend(loc="upper right")
+    ax.set_title("Task 3: Attenuation reduces the received amplitude (no noise)")
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/2_attenuation.png", dpi=150)
+    plt.close(fig)
+
+
+# ------------------------------------------------------------------
+# Tasks 4 & 5: different noise levels and signal amplitudes, input vs output
+# ------------------------------------------------------------------
+def _grid(row_vals, row_kind, fname, title):
+    fig, axes = plt.subplots(len(row_vals), len(NOISE_LEVELS), figsize=(15, 2.6 * len(row_vals) + 1),
                              sharex=True, sharey=True)
-    for i, g in enumerate(attenuations):
-        for j, n in enumerate(noise_levels):
-            rx, att, _ = channel(tx, g, n)
-            snr, loss, corr, dist = evaluate(tx, rx, att)
-            rows.append((g, n, snr, loss, corr, dist))
+    rows = []
+    for i, rv in enumerate(row_vals):
+        for j, n in enumerate(NOISE_LEVELS):
+            a, g = (rv, 1.0) if row_kind == "amplitude" else (A_REF, rv)
+            tx, rx, row = run_case(a, g, n)
+            rows.append(row)
             ax = axes[i, j]
             ax.plot(t * 1e3, tx, "k--", lw=.8)
             ax.plot(t * 1e3, rx, lw=.8)
-            snr_txt = "∞" if np.isinf(snr) else f"{snr:.1f}"
-            ax.set_title(f"G={g}, noise={n} V\nSNR={snr_txt} dB", fontsize=9)
+            name = f"A={a} V" if row_kind == "amplitude" else f"G={g}"
+            ax.set_title(f"{name}, noise={n} V\nSNR={snr_label(row['snr_dB'])} dB", fontsize=9)
             ax.grid(alpha=.3)
-    for ax in axes[-1]: ax.set_xlabel("Time (ms)")
-    for ax in axes[:, 0]: ax.set_ylabel("V")
-    fig.suptitle("Tasks 4-5: Input (dashed) vs output under all conditions")
-    fig.tight_layout(); fig.savefig("figures/3_all_conditions.png", dpi=150); plt.close(fig)
+    for ax in axes[-1]:
+        ax.set_xlabel("Time (ms)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("V")
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/{fname}", dpi=150)
+    plt.close(fig)
     return rows
- 
- 
-# ---------------------------------------------------------------
-# Task 6: performance evaluation
-# ---------------------------------------------------------------
-def task_evaluation(rows):
-    print("\nTask 6: Communication performance")
-    print(f"{'Gain':>5} {'Noise(V)':>9} {'SNR(dB)':>9} {'AmpLoss(dB)':>12} {'Corr':>6} {'Distortion%':>12}")
-    print("-" * 58)
-    for g, n, snr, loss, corr, dist in rows:
-        s = "inf" if np.isinf(snr) else f"{snr:.2f}"
-        print(f"{g:>5} {n:>9} {s:>9} {loss:>12.2f} {corr:>6.3f} {dist:>12.2f}")
- 
-    with open("figures/results_table.csv", "w") as f:
-        f.write("gain,noise_rms_V,snr_dB,amplitude_loss_dB,correlation,distortion_pct\n")
-        for r in rows: f.write(",".join(str(round(v, 4)) for v in r) + "\n")
- 
-    # SNR vs noise level for each attenuation
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
-    sweep = np.linspace(0.05, 1.5, 40)
-    tx = transmitter(A_tx)
-    for g in attenuations:
-        snrs, dists = [], []
-        for n in sweep:
-            rx, att, _ = channel(tx, g, n)
-            s, _, _, d = evaluate(tx, rx, att)
-            snrs.append(s); dists.append(d)
-        ax1.plot(sweep, snrs, label=f"G = {g}")
-        ax2.plot(sweep, dists, label=f"G = {g}")
-    ax1.set_xlabel("Noise RMS (V)"); ax1.set_ylabel("SNR (dB)"); ax1.set_title("SNR vs noise level")
-    ax2.set_xlabel("Noise RMS (V)"); ax2.set_ylabel("Distortion (%)"); ax2.set_title("Waveform distortion vs noise level")
-    for ax in (ax1, ax2): ax.grid(alpha=.3); ax.legend()
-    fig.suptitle("Task 6: Performance evaluation")
-    fig.tight_layout(); fig.savefig("figures/4_performance.png", dpi=150); plt.close(fig)
 
+
+def task_combinations():
+    rows = _grid(AMPLITUDES, "amplitude", "3_amplitude_vs_noise.png",
+                 "Tasks 4-5: Input (dashed) vs output, different signal amplitudes and noise levels (G = 1)")
+    rows += _grid(GAINS, "gain", "4_attenuation_vs_noise.png",
+                  "Tasks 4-5: Input (dashed) vs output, different channel attenuation and noise levels (A = 2 V)")
+    return rows
+
+
+# ------------------------------------------------------------------
+# Task 6: performance evaluation
+# ------------------------------------------------------------------
+def task_evaluation(rows):
+    df = pd.DataFrame(rows).drop_duplicates(subset=["tx_amp_V", "gain", "noise_rms_V"]).round(4)
+    df.to_csv(f"{OUT}/results_table.csv", index=False)
+    print("\nTask 6: Communication performance")
+    print(df.to_string(index=False))
+
+    # Measured vs theoretical curves. SNR depends only on received amplitude a = A*G.
+    sweep = np.linspace(0.05, 1.5, 40)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.2))
+    for a in [2.0, 1.0, 0.2]:
+        snr_m, dist_m = [], []
+        for n in sweep:
+            _, _, r = run_case(a, 1.0, n)
+            snr_m.append(r["snr_dB"])
+            dist_m.append(r["distortion_pct"])
+        snr_th = 10 * np.log10((a ** 2 / 2) / sweep ** 2)
+        dist_th = (1 - 1 / np.sqrt(1 + 10 ** (-snr_th / 10))) * 100
+        line, = ax1.plot(sweep, snr_m, label=f"received amp = {a} V (measured)")
+        ax1.plot(sweep, snr_th, ":", color="k", lw=1)
+        ax2.plot(sweep, dist_m, color=line.get_color(), label=f"received amp = {a} V")
+        ax2.plot(sweep, dist_th, ":", color="k", lw=1)
+    ax1.plot([], [], ":", color="k", label="theory")
+    ax1.set(xlabel="Noise RMS (V)", ylabel="SNR (dB)", title="SNR vs noise level")
+    ax2.set(xlabel="Noise RMS (V)", ylabel="Distortion, (1 − ρ) × 100 (%)",
+            title="Waveform distortion vs noise level")
+    for ax in (ax1, ax2):
+        ax.grid(alpha=.3)
+        ax.legend(fontsize=8)
+    fig.suptitle("Task 6: Performance evaluation (received amplitude = A × G)")
+    fig.tight_layout()
+    fig.savefig(f"{OUT}/5_performance.png", dpi=150)
+    plt.close(fig)
+    return df
+
+
+# ------------------------------------------------------------------
+# Task 1: circuit schematic (equivalent of the Proteus circuit)
+# ------------------------------------------------------------------
 def circuit_diagram():
     with schemdraw.Drawing(show=False) as d:
-        d.config(fontsize=12)
-        NODE_X, SIG_Y, NOISE_Y = 8, 3, -0.8
-    
-        # --- Transmitter: Vs ---------------------------------------------------
-        d += elm.Ground().at((0, 0.6))
-        d += elm.SourceSin().up().at((0, 0.6)).to((0, SIG_Y)).label("Vs\n2 V pk\n1 kHz", loc="top", ofst=0.3)
-        d += elm.Line().right(1.2)
-        d += elm.Dot(open=True).label("Vin", loc="top")
-        # --- Channel attenuation: R1 -------------------------------------------
-        d += elm.ResistorVar().right(3.5).label("R1 = 10k / 20k / 100k", loc="top") \
-            .label("channel loss: G = Rf/R1", loc="bottom", fontsize=10)
-        d += elm.Line().right().tox(NODE_X)
-        node = d.add(elm.Dot())
-    
-        # --- Noise source: Vn -> R2 ---------------------------------------------
-        d += elm.Ground().at((0, -3.2))
-        d += elm.Source().up().at((0, -3.2)).to((0, NOISE_Y)).label("Vn\nnoise\n0–1 V RMS", loc="top", ofst=0.3)
-        d += elm.Line().right(1.2)
-        d += elm.Resistor().right(3.5).label("R2 = 10 kΩ", loc="bottom")
-        d += elm.Line().right().tox(NODE_X)
-        d += elm.Line().up().toy(SIG_Y)
-    
-        # --- Summing op-amp -----------------------------------------------------
-        op = elm.Opamp(leads=True).right().anchor("in1").at((NODE_X + 1.2, SIG_Y)) \
-            .label("U1  741", loc="center", fontsize=9)
-        d += op
-        d += elm.Line().at(node.center).to(op.in1)
-        d += elm.Line().left(0.6).at(op.in2)
+        d.config(fontsize=11)
+        # ---- U1: inverting summing amplifier -----------------------------
+        U1 = elm.Opamp(leads=True).anchor("in1").at((0, 0))
+        d += U1
+        d += elm.Line().at(U1.in2).down(0.5)
         d += elm.Ground()
-    
-        # --- Feedback resistor Rf -----------------------------------------------
-        d += elm.Line().up(2).at(node.center)
-        d += elm.Resistor().right().tox(op.out[0] + 0.8).label("Rf = 10 kΩ  (summing)", loc="top")
-        d += elm.Line().down().toy(op.out)
-        out = d.add(elm.Dot())
-        d += elm.Line().at(op.out).to(out.center)
-    
-        # --- Receiver: load + probe ---------------------------------------------
-        d += elm.Line().right(1.6).at(out.center)
-        rl_top = d.add(elm.Dot())
-        d += elm.Resistor().down(2.5).label("RL\n10 kΩ", loc="bottom")
+        d += elm.Line().at(U1.vd).up(0.5).label("+15 V", loc="top", fontsize=9)
+        d += elm.Line().at(U1.vs).down(0.5).label("−15 V", loc="bottom", fontsize=9)
+        d += elm.Label().at((U1.out.x - 1.3, U1.out.y + 0.45)).label("U1", fontsize=9)
+
+        # summing node
+        NX = -2.5
+        d += elm.Line().at(U1.in1).to((NX, 0))
+        d += elm.Dot().at((NX, 0))
+        # signal branch: Vs -> R1 -> node
+        d += elm.Resistor().at((NX, 0)).to((-6.0, 0)).label("R1", loc="top")
+        d += elm.Label().at((-4.25, -0.75)).label("10k / 20k / 100k", fontsize=9)
+        d += elm.Line().at((-6.0, 0)).to((-7.5, 0)).dot(open=True).label("Vin", loc="top")
+        d += elm.Line().at((-7.5, 0)).to((-7.5, -0.5))
+        d += elm.SourceSin().at((-7.5, -3.2)).to((-7.5, -0.5))
+        d += elm.Ground().at((-7.5, -3.2))
+        d += elm.Label().at((-8.0, -1.85)).label("Vs\n2 V pk\n1 kHz", halign="right", fontsize=10)
+        # noise branch: Vn -> R2 -> node
+        d += elm.Resistor().at((NX, 0)).to((NX, -2.6))
+        d += elm.Source().at((NX, -5.6)).to((NX, -2.6))
+        d += elm.Ground().at((NX, -5.6))
+        d += elm.Label().at((NX + 0.3, -1.3)).label("R2 = 10 kΩ", halign="left", fontsize=10)
+        d += elm.Label().at((NX - 0.5, -4.1)).label("Vn\n0–1 V RMS\nnoise", halign="right", fontsize=10)
+        # feedback Rf
+        OX, OY = U1.out.x, U1.out.y
+        FX = OX + 0.8
+        d += elm.Line().at((NX, 0)).to((NX, 2.4))
+        d += elm.Resistor().at((NX, 2.4)).to((FX, 2.4)).label("Rf = 10 kΩ", loc="top")
+        d += elm.Line().at((FX, 2.4)).to((FX, OY))
+        d += elm.Line().at(U1.out).to((FX, OY)).dot()
+
+        # ---- U2: unity-gain inverter (restores polarity) ------------------
+        N2X = FX + 3.4
+        U2 = elm.Opamp(leads=True).anchor("in1").at((N2X + 2.0, OY))
+        d += U2
+        d += elm.Line().at(U2.in2).down(0.5)
         d += elm.Ground()
-        d += elm.Line().right(1.2).at(rl_top.center)
-        d += elm.Dot(open=True).label("Vout\n(receiver /\noscilloscope)", loc="right")
-    
-        d.save("figures/5_circuit_diagram.png", dpi=170)
-        print("saved figures/5_circuit_diagram.png")
- 
- 
+        d += elm.Line().at(U2.vd).up(0.5).label("+15 V", loc="top", fontsize=9)
+        d += elm.Line().at(U2.vs).down(0.5).label("−15 V", loc="bottom", fontsize=9)
+        d += elm.Label().at((U2.out.x - 1.3, U2.out.y + 0.45)).label("U2", fontsize=9)
+        d += elm.Resistor().at((FX, OY)).to((N2X, OY)).label("R3 = 10 kΩ", loc="top")
+        d += elm.Line().at((N2X, OY)).to(U2.in1).at((N2X, OY))
+        d += elm.Dot().at((N2X, OY))
+        d += elm.Line().at((N2X, OY)).to((N2X, OY + 2.4))
+        d += elm.Resistor().at((N2X, OY + 2.4)).to((U2.out.x + 0.8, OY + 2.4)).label("R4 = 10 kΩ", loc="top")
+        d += elm.Line().at((U2.out.x + 0.8, OY + 2.4)).to((U2.out.x + 0.8, U2.out.y))
+        d += elm.Line().at(U2.out).to((U2.out.x + 0.8, U2.out.y)).dot()
+
+        # ---- Receiver: RL + probe ----------------------------------------
+        RX = U2.out.x + 2.2
+        d += elm.Line().at((U2.out.x + 0.8, U2.out.y)).to((RX, U2.out.y)).dot()
+        d += elm.Resistor().at((RX, U2.out.y)).to((RX, U2.out.y - 2.6))
+        d += elm.Ground()
+        d += elm.Label().at((RX + 0.3, U2.out.y - 1.3)).label("RL = 10 kΩ", halign="left", fontsize=10)
+        d += elm.Line().at((RX, U2.out.y)).to((RX + 1.2, U2.out.y))
+        d += elm.Dot(open=True).label("Vout", loc="right")
+        d += elm.Label().at((RX + 1.0, U2.out.y + 0.6)).label("(receiver)", halign="left", fontsize=9)
+        d += elm.Label().at((-7.5, 4.2)).label(
+            "Vout = G·Vs + Vn,   G = Rf/R1 = 1 / 0.5 / 0.1   (U1 and U2 each invert, net gain is positive)",
+            fontsize=10, halign="left")
+        d.save(f"{OUT}/6_circuit_diagram.png", dpi=170)
+        print(f"saved {OUT}/6_circuit_diagram.png")
+
+
 if __name__ == "__main__":
     block_diagram()
     task_noise()
@@ -213,4 +313,4 @@ if __name__ == "__main__":
     rows = task_combinations()
     task_evaluation(rows)
     circuit_diagram()
-    print("\nFigures and results_table.csv saved in ./figures")
+    print(f"\nFigures and results_table.csv saved in ./{OUT}")
